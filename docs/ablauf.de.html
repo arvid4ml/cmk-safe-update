@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><title>cmk_safe_update.py – Ablauf</title>
+<!-- Composition pattern: THE BIG OBJECT (blueprint) – a staircase of versions with a backup
+     under every step; rollback arcs lead back down; the numbered rail is the story path. 1280x900. -->
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Saira+Condensed:wght@600;700&family=IBM+Plex+Mono:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0} svg{display:block}
+:root{--bg:#123A66;--bg-2:#0D3054;--line:#D8E8F8;--line-soft:rgb(216 232 248 / .45);--ink:#EAF2FB;--ink-muted:#9FB8D4;
+--chart-1:#3E9BD6;--chart-2:#B8860B;--chart-3:#C75B9B;--chart-4:#6F9436;
+--font-display:'Saira Condensed',sans-serif;--font-body:'IBM Plex Mono',monospace}
+html,body{background:var(--bg)} body{width:1280px;font-family:var(--font-body);color:var(--ink)}
+.canvas{position:relative;width:1280px;height:900px;overflow:hidden;background:var(--bg)}
+.grid-bg{position:absolute;inset:0;opacity:.22;background-image:linear-gradient(var(--line-soft) 1px,transparent 1px),linear-gradient(90deg,var(--line-soft) 1px,transparent 1px);background-size:40px 40px}
+.vignette{position:absolute;inset:0;background:radial-gradient(ellipse at 45% 45%,transparent 55%,rgb(13 48 84 / .55) 100%)}
+.frame{position:absolute;inset:12px;border:2px solid var(--line)} .frame::after{content:"";position:absolute;inset:5px;border:1px solid var(--line-soft)}
+svg.drawing{position:absolute;inset:0}
+.kicker{position:absolute;left:56px;top:44px;font:500 14px/1 var(--font-body);letter-spacing:.12em;color:var(--ink-muted);white-space:nowrap}
+h1{position:absolute;left:56px;top:70px;font:700 60px/.95 var(--font-display);text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
+.sub{position:absolute;left:56px;top:142px;font:400 16px/1.5 var(--font-body);white-space:nowrap}
+.hero{position:absolute;left:930px;top:40px;display:flex;align-items:center;gap:18px}
+.hero b{font:700 140px/.9 var(--font-display)} .hero span{font:500 16px/1.4 var(--font-body);white-space:nowrap}
+.t-ver{font:700 40px var(--font-display);letter-spacing:.03em;fill:var(--ink)}
+.t-box{font:600 20px var(--font-display);letter-spacing:.05em;fill:var(--ink);text-transform:uppercase}
+.t-ann{font:400 13px var(--font-body);fill:var(--ink-muted)} .t-lab{font:500 13px var(--font-body);fill:var(--ink)}
+.t-num{font:600 14px var(--font-body);fill:var(--bg)} .t-cap{font:500 13px var(--font-body);fill:var(--ink-muted);letter-spacing:.08em}
+</style></head><body><div class="canvas">
+<div class="grid-bg"></div><div class="vignette"></div><div class="frame"></div>
+<svg class="drawing" width="1280" height="900" viewBox="0 0 1280 900">
+<defs><pattern id="h" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="10" stroke="var(--line-soft)" stroke-width="1"/></pattern>
+<marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="var(--chart-3)"/></marker>
+<marker id="u" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="var(--line)"/></marker></defs>
+<path d="M56 660 H1224" stroke="var(--line)" stroke-width="2"/>
+<path d="M80 660 V600 H430 V480 H800 V360 H1200 V660 Z" fill="var(--bg-2)" stroke="var(--line)" stroke-width="2.5"/>
+<path d="M80 660 V600 H430 V480 H800 V360 H1200 V660 Z" fill="url(#h)" opacity=".5"/>
+<text x="104" y="578" class="t-ver">2.4.0p15</text><text x="106" y="626" class="t-ann">Ausgangsstand</text>
+<text x="454" y="458" class="t-ver">2.4.0p43</text>
+<text x="824" y="338" class="t-ver">2.5.0p23</text><text x="1012" y="412" class="t-lab">aktuellste Version</text><text x="1012" y="432" class="t-ann">für dieses OS</text>
+<path d="M1176 360 V300 h-34 l8 10 l-8 10 h34" fill="var(--chart-4)" stroke="var(--line)" stroke-width="1.5"/>
+<path d="M396 590 V508" stroke="var(--line)" stroke-width="2" marker-end="url(#u)"/>
+<path d="M766 470 V388" stroke="var(--line)" stroke-width="2" marker-end="url(#u)"/>
+<g><rect x="452" y="506" width="170" height="58" fill="var(--bg)" stroke="var(--chart-2)" stroke-width="2"/><path d="M452 522 H622" stroke="var(--chart-2)" stroke-width="1.5"/><rect x="522" y="514" width="30" height="5" fill="var(--chart-2)"/>
+<text x="464" y="544" class="t-lab">Backup 1</text><text x="464" y="558" class="t-ann" font-size="13">vor-2.4.0p43.tar.gz</text></g>
+<text x="452" y="594" class="t-cap">SCHRITT 1 · PATCH-UPDATE</text><text x="452" y="616" class="t-ann">neuester Patch der Major-Version</text>
+<g><rect x="822" y="386" width="170" height="58" fill="var(--bg)" stroke="var(--chart-2)" stroke-width="2"/><path d="M822 402 H992" stroke="var(--chart-2)" stroke-width="1.5"/><rect x="892" y="394" width="30" height="5" fill="var(--chart-2)"/>
+<text x="834" y="424" class="t-lab">Backup 2</text><text x="834" y="438" class="t-ann">vor-2.5.0p23.tar.gz</text></g>
+<text x="822" y="474" class="t-cap">SCHRITT 2 · MAJOR-UPDATE</text><text x="822" y="496" class="t-ann">keine Major-Version wird übersprungen</text>
+<path d="M500 420 C470 340 320 350 300 528" fill="none" stroke="var(--chart-3)" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#a)"/>
+<text x="168" y="388" class="t-lab">Fehler? Rollback</text><text x="168" y="408" class="t-ann">omd restore</text>
+<path d="M870 300 C840 220 690 230 670 408" fill="none" stroke="var(--chart-3)" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#a)"/>
+<text x="538" y="268" class="t-lab">Fehler? Rollback</text><text x="538" y="288" class="t-ann">omd restore</text>
+<path d="M56 702 H634 M56 696 v12 M634 696 v12" stroke="var(--line-soft)" stroke-width="1.5"/><rect x="270" y="692" width="150" height="20" fill="var(--bg)"/><text x="345" y="707" text-anchor="middle" class="t-cap">EINMAL PRO LAUF</text>
+<path d="M644 702 H1222 M644 696 v12 M1222 696 v12" stroke="var(--line-soft)" stroke-width="1.5"/><rect x="818" y="692" width="230" height="20" fill="var(--bg)"/><text x="933" y="707" text-anchor="middle" class="t-cap">FÜR JEDEN UPDATE-SCHRITT</text>
+<rect x="56" y="716" width="186" height="118" fill="var(--bg-2)" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="80" cy="742" r="13" fill="var(--chart-1)" stroke="var(--line)" stroke-width="1.5"/><text x="80" y="747" text-anchor="middle" class="t-num">1</text>
+<text x="102" y="749" class="t-box">Katalog</text><text x="70" y="786" class="t-lab">Ziel wird selbst</text><text x="70" y="808" class="t-ann">ermittelt</text>
+<path d="M242 775 h10" stroke="var(--line)" stroke-width="1.5"/>
+<rect x="252" y="716" width="186" height="118" fill="var(--bg-2)" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="276" cy="742" r="13" fill="var(--chart-1)" stroke="var(--line)" stroke-width="1.5"/><text x="276" y="747" text-anchor="middle" class="t-num">2</text>
+<text x="298" y="749" class="t-box">Vorprüfung</text><text x="266" y="786" class="t-lab">Platz, MKPs,</text><text x="266" y="808" class="t-ann">verteiltes Setup</text>
+<path d="M438 775 h10" stroke="var(--line)" stroke-width="1.5"/>
+<rect x="448" y="716" width="186" height="118" fill="var(--bg-2)" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="472" cy="742" r="13" fill="var(--chart-1)" stroke="var(--line)" stroke-width="1.5"/><text x="472" y="747" text-anchor="middle" class="t-num">3</text>
+<text x="494" y="749" class="t-box">Paket prüfen</text><text x="462" y="786" class="t-lab">SHA-256 + GPG,</text><text x="462" y="808" class="t-ann">Schlüssel gepinnt</text>
+<path d="M634 775 h10" stroke="var(--line)" stroke-width="1.5"/>
+<rect x="644" y="716" width="186" height="118" fill="var(--bg-2)" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="668" cy="742" r="13" fill="var(--chart-2)" stroke="var(--line)" stroke-width="1.5"/><text x="668" y="747" text-anchor="middle" class="t-num">4</text>
+<text x="690" y="749" class="t-box">Backup</text><text x="658" y="786" class="t-lab">Site stoppen,</text><text x="658" y="808" class="t-ann">omd backup + Test</text>
+<path d="M830 775 h10" stroke="var(--line)" stroke-width="1.5"/>
+<rect x="840" y="716" width="186" height="118" fill="var(--bg-2)" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="864" cy="742" r="13" fill="var(--chart-2)" stroke="var(--line)" stroke-width="1.5"/><text x="864" y="747" text-anchor="middle" class="t-num">5</text>
+<text x="886" y="749" class="t-box">omd update</text><text x="854" y="786" class="t-lab">Konflikt → Abbruch</text><text x="854" y="808" class="t-ann">(unbeaufsichtigt)</text>
+<path d="M1026 775 h10" stroke="var(--line)" stroke-width="1.5"/>
+<rect x="1036" y="716" width="186" height="118" fill="var(--bg-2)" stroke="var(--line)" stroke-width="1.5"/>
+<circle cx="1060" cy="742" r="13" fill="var(--chart-4)" stroke="var(--line)" stroke-width="1.5"/><text x="1060" y="747" text-anchor="middle" class="t-num">6</text>
+<text x="1082" y="749" class="t-box">Gesundheit</text><text x="1050" y="786" class="t-lab">omd status,</text><text x="1050" y="808" class="t-ann">GUI-Login lokal</text>
+
+<text x="56" y="860" class="t-ann">Alpha · ohne Gewähr · zuerst auf einer Test-VM oder mit VM-Snapshot prüfen</text><text x="1224" y="860" text-anchor="end" class="t-ann">Beispielpfad: Ubuntu 24.04, Katalogstand 07.12.2026</text>
+</svg>
+<div class="kicker">ALPHA · CMK_SAFE_UPDATE.PY V2.3 · CHECKMK RAW / COMMUNITY</div><h1>Checkmk-Update in Stufen</h1><div class="sub">Backup vor jedem Schritt · Gesundheitscheck danach · bei Fehler zurück.</div>
+<div class="hero"><b data-hero>1</b><span>Backup vor<br>jedem Schritt</span></div>
+</div></body></html>
