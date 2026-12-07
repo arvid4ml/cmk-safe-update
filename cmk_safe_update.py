@@ -1,7 +1,10 @@
 #!/usr/bin/env -S uv run --script
 # -*- coding: utf-8 -*-
 # =============================================================================================
-#  cmk_safe_update.py  v2.4  -  sicheres, vollautomatisches Update von Checkmk Raw/Community
+#  cmk_safe_update.py  v2.4-alpha  -  mehrstufiges Update von Checkmk Raw/Community
+#
+#  ALPHA-VERSION: noch an keiner produktiven Site erprobt. Ohne Gewaehr. Zuerst auf einer
+#  Test-VM ausprobieren und vor jedem echten Lauf einen VM-Snapshot anlegen.
 # =============================================================================================
 #
 #  KURZ: Das Script ermittelt das Ziel SELBST und aktualisiert Schritt fuer Schritt, bis die
@@ -132,7 +135,7 @@ except ImportError:  # Fallback: reine Standardbibliothek
 
 CONSOLE = None  # wird in setup_logging() gesetzt, wenn rich aktiv ist
 
-__version__ = "2.4"
+__version__ = "2.4-alpha"
 
 # ---------------------------------------------------------------- Konstanten
 VERSIONS_URL = "https://download.checkmk.com/stable_downloads.json"
@@ -1394,7 +1397,11 @@ def _sigterm(*_):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Sicheres mehrstufiges Checkmk-Update (Raw/Community)")
+    ap = argparse.ArgumentParser(
+        description="Mehrstufiges Checkmk-Update (Raw/Community) mit Backup und Rollback. "
+                    "ALPHA-Version %s: ohne Gewaehr, zuerst auf einer Test-VM pruefen."
+                    % __version__)
+    ap.add_argument("--version", action="version", version="cmk_safe_update " + __version__)
     ap.add_argument("--site", action="append", help="Site (mehrfach moeglich)")
     ap.add_argument("--all-sites", action="store_true")
     ap.add_argument("--status", action="store_true", help="nur Stand anzeigen")
@@ -1453,6 +1460,9 @@ def main():
     if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:  # nohup respektieren
         signal.signal(signal.SIGHUP, _sigterm)  # abgerissene SSH-Sitzung: geordnet abbrechen
     log.info("cmk_safe_update %s - Log: %s", __version__, logfile)
+    if not args.status:
+        log.warning("ALPHA-Version: ohne Gewaehr. Zuerst auf einer Test-VM pruefen, "
+                    "vor jedem echten Lauf VM-Snapshot anlegen.")
     log.info("Python %s (%s), uv-Umgebung: %s, rich: %s", sys.version.split()[0],
              sys.executable, "ja" if sys.prefix != sys.base_prefix else "nein",
              "ja" if CONSOLE is not None else "nein")

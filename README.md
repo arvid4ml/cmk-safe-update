@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-C75B9B?style=flat-square">
-  <img alt="Script version 2.4" src="https://img.shields.io/badge/script-v2.4-3E9BD6?style=flat-square">
+  <img alt="Script version 2.4-alpha" src="https://img.shields.io/badge/script-v2.4--alpha-3E9BD6?style=flat-square">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-6F9436?style=flat-square">
   <img alt="Python 3.9+" src="https://img.shields.io/badge/python-3.9%2B-B8860B?style=flat-square&logo=python&logoColor=white">
 </p>
@@ -120,7 +120,7 @@ Results of the code reviews (v2.3 and v2.4):
 - The pinned fingerprint `B1E7 1065 75B7 23F0 0611 C612 434D AC48 C450 3261` matched the key served by `download.checkmk.com` on 2026-12-07. Compare it yourself with the Checkmk documentation.
 - Update paths were computed correctly from the live catalog for Ubuntu 22.04/24.04, Debian 12, EL 8/9 and SLES 15 SP6; on Ubuntu 20.04 the script correctly stops and asks for an OS upgrade.
 
-What v2.4 fixed after three review rounds (two critical reviewers, one final review):
+What v2.4-alpha fixed after three review rounds (two critical reviewers, one final review):
 
 - `.deb` signatures are mandatory; crafted packages (duplicate or extra parts, foreign key, signature block taken from another package) are refused.
 - RPM packages must carry a valid signature of the pinned Checkmk key, not of just any key in the RPM keyring.
@@ -179,11 +179,11 @@ After a successful update, do by hand: acknowledge incompatible Werks in the GUI
 
 ## Checksums
 
-`cmk_safe_update.py` v2.4, as committed in this repository:
+`cmk_safe_update.py` v2.4-alpha, as committed in this repository:
 
 ```text
-SHA-256  f4c9082f178956e68392f99a07904d9c9537a45f09264a413288d48b11729dc6
-SHA-512  6ae9a6dfe6b038df5251f7451f1facf36fa1e2ff41aa442dac217ab08a086e7d5e890f3208b811b5bfc5ca33b73c5deb84b5f9d2e8727abc3e2b6aaf69851d18
+SHA-256  40bcbfafbebc913afe93b666c71b10c19d710da3090c1c9f66e0651a0100b32c
+SHA-512  0726b4ca8ed9d3e4f3c3b95290c5c107a023f58e33d2206cf72b0007cb8f439bc2cc75ae8771b8e47727a1cafd126a29292224e87c36c017ba008d7aa5793616
 ```
 
 ```bash

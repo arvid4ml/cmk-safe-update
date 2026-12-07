@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Status: Alpha" src="https://img.shields.io/badge/Status-Alpha-C75B9B?style=flat-square">
-  <img alt="Skript-Version 2.4" src="https://img.shields.io/badge/Skript-v2.4-3E9BD6?style=flat-square">
+  <img alt="Skript-Version 2.4-alpha" src="https://img.shields.io/badge/Skript-v2.4--alpha-3E9BD6?style=flat-square">
   <img alt="Lizenz: MIT" src="https://img.shields.io/badge/Lizenz-MIT-6F9436?style=flat-square">
   <img alt="Python 3.9+" src="https://img.shields.io/badge/Python-3.9%2B-B8860B?style=flat-square&logo=python&logoColor=white">
 </p>
@@ -118,7 +118,7 @@ Ergebnisse der Code-Reviews (v2.3 und v2.4):
 - Der hinterlegte Fingerprint `B1E7 1065 75B7 23F0 0611 C612 434D AC48 C450 3261` stimmte am 07.12.2026 mit dem Schlüssel überein, den `download.checkmk.com` ausliefert. Vergleiche ihn selbst mit der Checkmk-Dokumentation.
 - Die Update-Pfade wurden aus dem echten Katalog für Ubuntu 22.04/24.04, Debian 12, EL 8/9 und SLES 15 SP6 richtig berechnet; unter Ubuntu 20.04 hält das Skript richtig an und verlangt ein OS-Upgrade.
 
-Was v2.4 nach drei Prüfrunden behoben hat (zwei kritische Prüfer, ein Abschluss-Review):
+Was v2.4-alpha nach drei Prüfrunden behoben hat (zwei kritische Prüfer, ein Abschluss-Review):
 
 - `.deb`-Signaturen sind Pflicht; präparierte Pakete (doppelte oder zusätzliche Bestandteile, fremder Schlüssel, Signaturblock aus einem anderen Paket) werden abgelehnt.
 - RPM-Pakete brauchen eine gültige Signatur des hinterlegten Checkmk-Schlüssels, nicht irgendeines Schlüssels im RPM-Schlüsselbund.
@@ -177,11 +177,11 @@ Nach einem erfolgreichen Update von Hand: inkompatible Werks in der GUI quittier
 
 ## Prüfsummen
 
-`cmk_safe_update.py` v2.4, so wie in diesem Repository abgelegt:
+`cmk_safe_update.py` v2.4-alpha, so wie in diesem Repository abgelegt:
 
 ```text
-SHA-256  f4c9082f178956e68392f99a07904d9c9537a45f09264a413288d48b11729dc6
-SHA-512  6ae9a6dfe6b038df5251f7451f1facf36fa1e2ff41aa442dac217ab08a086e7d5e890f3208b811b5bfc5ca33b73c5deb84b5f9d2e8727abc3e2b6aaf69851d18
+SHA-256  40bcbfafbebc913afe93b666c71b10c19d710da3090c1c9f66e0651a0100b32c
+SHA-512  0726b4ca8ed9d3e4f3c3b95290c5c107a023f58e33d2206cf72b0007cb8f439bc2cc75ae8771b8e47727a1cafd126a29292224e87c36c017ba008d7aa5793616
 ```
 
 ```bash
