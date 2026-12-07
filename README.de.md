@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Status: Alpha" src="https://img.shields.io/badge/Status-Alpha-C75B9B?style=flat-square">
-  <img alt="Skript-Version 2.3" src="https://img.shields.io/badge/Skript-v2.3-3E9BD6?style=flat-square">
+  <img alt="Skript-Version 2.4" src="https://img.shields.io/badge/Skript-v2.4-3E9BD6?style=flat-square">
   <img alt="Lizenz: MIT" src="https://img.shields.io/badge/Lizenz-MIT-6F9436?style=flat-square">
   <img alt="Python 3.9+" src="https://img.shields.io/badge/Python-3.9%2B-B8860B?style=flat-square&logo=python&logoColor=white">
 </p>
@@ -20,7 +20,7 @@
 ---
 
 > [!WARNING]
-> **Alpha, ohne Gewähr.** Das Skript läuft als root und verändert ein produktives Monitoring-System. Probiere es zuerst auf einer Test-VM aus und lege vor jedem echten Lauf einen VM-Snapshot an. Für dieses Review wurde der Code gelesen und die Pfadplanung gegen den echten Checkmk-Katalog ausgeführt; an einer echten Checkmk-Site wurde das Skript dabei **nicht** ausgeführt.
+> **Alpha, ohne Gewähr.** Das Skript läuft als root und verändert ein produktives Monitoring-System. Probiere es zuerst auf einer Test-VM aus und lege vor jedem echten Lauf einen VM-Snapshot an. Der Code wurde mehrfach geprüft und ist mit 52 Tests gegen ein nachgestelltes `omd` abgedeckt; an einer echten Checkmk-Site wurde das Skript dabei **nicht** ausgeführt.
 
 ## Kurzfassung
 
@@ -81,7 +81,7 @@ Offline: `--versions-file stable_downloads.json --pubkey-file Check_MK-pubkey.gp
 | `--backup-once` | aus | Nur ein Backup vor dem ersten Schritt |
 | `--backup-dir DIR` | `/var/backups/checkmk` | Ablage der Backups |
 | `--keep-backups N` | `5` | Je Site die N neuesten Backups behalten (`0` = alle); Backups des laufenden Laufs werden nie gelöscht |
-| `--require-gpg` | aus | `.deb` ohne eingebetteten GPG-Signaturblock ablehnen |
+| `--allow-unsigned-deb` | aus | `.deb` ohne eingebetteten GPG-Signaturblock zulassen (nur SHA-256). **Schwächt die Sicherheit.** |
 | `--gpg-fingerprint FPR` | Checkmk-Release-Schlüssel | Erwarteter Fingerprint des Signaturschlüssels |
 | `--pkg-dir DIR` | `/var/tmp/cmk_update_pkgs` | Download-Verzeichnis; muss allein root gehören |
 | `--versions-file DATEI` | – | Lokaler Katalog (offline) |
@@ -100,33 +100,50 @@ Was das Skript zum Schutz tut:
 
 | Schutz | Einzelheit |
 |---|---|
-| Geprüfte Pakete | SHA-256 aus dem Katalog (per TLS mit Zertifikatsprüfung geladen) plus GPG-Signatur gegen einen fest hinterlegten Fingerprint |
+| Geprüfte Pakete | SHA-256 aus dem Katalog (per TLS mit Zertifikatsprüfung geladen) **und** eine verpflichtende GPG-Signatur des fest hinterlegten Checkmk-Schlüssels. Bei `.deb` werden die signierten Inhalts-Hashes mit dem Paket verglichen; Pakete mit doppelten oder zusätzlichen Bestandteilen werden abgelehnt |
 | Backup vor jedem Schritt | `omd backup`; danach wird das ganze Archiv zurückgelesen und geprüft, bevor das Update beginnt |
 | Vorprüfungen | Platz für Backups, Versionen und Pakete; MKPs und lokale Dateien; pip-Module; nicht aktivierte Änderungen; verteiltes Monitoring |
 | Gesundheitscheck nach jedem Schritt | `omd status` muss alles als laufend melden; die Login-Seite muss lokal antworten |
-| Rollback | Automatisch oder auf Rückfrage aus dem Backup des gescheiterten Schritts |
+| Rollback | Automatisch oder auf Rückfrage aus dem Backup des gescheiterten Schritts; das Archiv wird gelesen und der Site zugeordnet, bevor etwas überschrieben wird |
+| Abbrüche | Strg+C, SIGTERM und eine abgerissene SSH-Sitzung werden während Paketinstallation, Backup, Update, Restore und Start zurückgehalten und an der nächsten sicheren Stelle ausgeführt |
 | Keine Major-Version wird übersprungen | Der Pfad wird in Einzelschritte zerlegt |
 | Nur ein Lauf gleichzeitig | Sperrdatei; Dateien entstehen nur für root lesbar (umask 077) |
 | Nachvollziehbarkeit | Vollständiges Log und eine Statusdatei je Site |
 
-Ergebnisse des Code-Reviews von v2.3:
+Ergebnisse der Code-Reviews (v2.3 und v2.4):
 
-- Kein Shell-Aufruf: Jedes Kommando ist eine Argumentliste; Site-Namen werden für `su` gequotet.
-- Keine Zugangsdaten, keine Telemetrie. Netzwerkziele sind `download.checkmk.com`, `127.0.0.1` für den Gesundheitscheck und PyPI, wenn uv `rich` installiert.
+- Kein Shell-Aufruf: Jedes Kommando ist eine Argumentliste; Site-Namen werden für `su` gequotet. Kommandos als Site-Benutzer bekommen keinen Zugriff auf das Terminal von root.
+- Keine Zugangsdaten, keine Telemetrie. Netzwerkziele sind `download.checkmk.com` (nur HTTPS, Weiterleitungen nur innerhalb von `*.checkmk.com`), `127.0.0.1` für den Gesundheitscheck und PyPI, wenn uv `rich` installiert.
 - Dateinamen aus dem Katalog werden geprüft, bevor sie in Pfaden oder URLs landen.
 - Der hinterlegte Fingerprint `B1E7 1065 75B7 23F0 0611 C612 434D AC48 C450 3261` stimmte am 07.12.2026 mit dem Schlüssel überein, den `download.checkmk.com` ausliefert. Vergleiche ihn selbst mit der Checkmk-Dokumentation.
 - Die Update-Pfade wurden aus dem echten Katalog für Ubuntu 22.04/24.04, Debian 12, EL 8/9 und SLES 15 SP6 richtig berechnet; unter Ubuntu 20.04 hält das Skript richtig an und verlangt ein OS-Upgrade.
 
-Bekannte Grenzen aus dem Review (in dieser Version nicht behoben):
+Was v2.4 nach drei Prüfrunden behoben hat (zwei kritische Prüfer, ein Abschluss-Review):
 
-1. **RPM-Systeme:** `rpm -K` akzeptiert die Signatur jedes Schlüssels im RPM-Schlüsselbund des Systems, nicht nur die des hinterlegten Checkmk-Schlüssels. Außerdem importiert das Skript den Checkmk-Schlüssel dauerhaft in diesen Schlüsselbund.
-2. **`.deb` ohne Signaturblock:** Dann schützt nur der SHA-256 aus dem Katalog, und Katalog und Paket kommen vom selben Server. Mit `--require-gpg` werden solche Pakete abgelehnt.
-3. **Strg+C:** Im Terminal erreicht es auch den laufenden `omd`-Prozess direkt. Während Backup, Update und Restore nicht drücken.
-4. **`--rollback` und Site-Namen:** Die Site wird aus dem Dateinamen geraten. Bei Namen wie `prod_2` (Unterstrich, dann Ziffer) ist das Ergebnis falsch, deshalb immer `--site NAME` mitgeben.
-5. **`--non-interactive --rollback-mode ask`** ohne Terminal führt keinen Rollback aus. Die Vorgabe beibehalten.
-6. **Der Gesundheitscheck ist flach:** Er belegt nicht, dass Checks, Benachrichtigungen oder Agenten funktionieren.
-7. **Backups enthalten Geheimnisse** (Passwort-Hashes, Automation-Keys). Sie sind nur für root lesbar, aber nicht verschlüsselt.
-8. **Hier nicht geprüft:** die Optionen für das unbeaufsichtigte `omd update` ab 2.5 und jeder Lauf an einer echten Site.
+- `.deb`-Signaturen sind Pflicht; präparierte Pakete (doppelte oder zusätzliche Bestandteile, fremder Schlüssel, Signaturblock aus einem anderen Paket) werden abgelehnt.
+- RPM-Pakete brauchen eine gültige Signatur des hinterlegten Checkmk-Schlüssels, nicht irgendeines Schlüssels im RPM-Schlüsselbund.
+- Strg+C oder SIGTERM beendet `omd` nicht mehr mitten in Backup, Update oder Restore und rollt kein gelungenes Update mehr zurück.
+- `--rollback` findet bei Namen wie `prod_2` die richtige Site und prüft vorher das Archiv.
+- Die Optionen für das unbeaufsichtigte `omd update` ab 2.5 stehen jetzt hinter dem Kommando `update`, wie es der omd-Quelltext verlangt.
+- Ein Probelauf schreibt keinen Status mehr; die Backup-Rotation verwechselt `prod` und `prod_2` nicht mehr; eine nicht schreibbare Statusdatei überspringt die Fehlerbehandlung nicht mehr.
+
+Bekannte Grenzen:
+
+1. **In diesen Reviews nie an einer echten Site gelaufen.** Der Ablauf ist nur mit einem nachgestellten `omd` getestet.
+2. **RPM-Zweig auf keinem echten RPM-System getestet.** Die Prüfung wertet die Ausgabe von `rpm -Kv` aus und lehnt alles ab, was sie nicht erkennt; schlimmstenfalls wird ein Paket zu Unrecht abgelehnt. Der Checkmk-Schlüssel wird dauerhaft in den RPM-Schlüsselbund des Systems eingetragen, auch bei `--dry-run`.
+3. **`omd update` ab 2.5:** Die Reihenfolge der Optionen folgt dem Quelltext von omd 2.5.0; die Checkmk-Dokumentation zeigt eine andere. Ausgeführt wurde hier keine von beiden.
+4. **Echte `.deb`-Prüfung:** Der Signaturblock des echten Pakets `check-mk-raw-2.4.0p43` wurde mit dem echten Checkmk-Schlüssel als gültig erkannt. Die Inhalts-Hashes sind mit erzeugten Testpaketen geprüft, nicht mit dem 286 MB großen Original.
+5. **Der Gesundheitscheck ist flach:** Er belegt nicht, dass Checks, Benachrichtigungen oder Agenten funktionieren.
+6. **Backups enthalten Geheimnisse** (Passwort-Hashes, Automation-Keys). Sie sind nur für root lesbar, aber nicht verschlüsselt.
+7. **Interaktiver Modus:** Strg+C geht an `omd` selbst, das das Update dann von sich aus abbricht.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+52 Tests, ohne root, ohne Netz, ohne Checkmk (einige brauchen `gpg`). Sie decken ab: Pfadplanung, Katalogprüfung, die Signaturprüfung der Pakete mit einem erzeugten Schlüssel, die Auswertung der RPM-Ausgabe, die Site-Erkennung beim Rollback, das Verhalten bei Abbruch und den kompletten Update-Ablauf gegen ein nachgestelltes `omd`: Erfolg, Konflikt, gescheiterter Gesundheitscheck mit Rollback, Abbruch während eines Updates, Probelauf.
 
 ## Zurückrollen
 
@@ -160,11 +177,11 @@ Nach einem erfolgreichen Update von Hand: inkompatible Werks in der GUI quittier
 
 ## Prüfsummen
 
-`cmk_safe_update.py` v2.3, so wie in diesem Repository abgelegt:
+`cmk_safe_update.py` v2.4, so wie in diesem Repository abgelegt:
 
 ```text
-SHA-256  1101724460a71413c9331956da00b44f1278db5b0b80f6f7c2761fff94cec4a3
-SHA-512  f9eabea66a4e2a381a68e0fd7920461085aa72a54ba2308d164c12d74cf7636e602f24202954b37f36fa62506fea224591e24909484ffbe82f8f32046a218a48
+SHA-256  f4c9082f178956e68392f99a07904d9c9537a45f09264a413288d48b11729dc6
+SHA-512  6ae9a6dfe6b038df5251f7451f1facf36fa1e2ff41aa442dac217ab08a086e7d5e890f3208b811b5bfc5ca33b73c5deb84b5f9d2e8727abc3e2b6aaf69851d18
 ```
 
 ```bash

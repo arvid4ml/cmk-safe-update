@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-C75B9B?style=flat-square">
-  <img alt="Script version 2.3" src="https://img.shields.io/badge/script-v2.3-3E9BD6?style=flat-square">
+  <img alt="Script version 2.4" src="https://img.shields.io/badge/script-v2.4-3E9BD6?style=flat-square">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-6F9436?style=flat-square">
   <img alt="Python 3.9+" src="https://img.shields.io/badge/python-3.9%2B-B8860B?style=flat-square&logo=python&logoColor=white">
 </p>
@@ -20,7 +20,7 @@
 ---
 
 > [!WARNING]
-> **Alpha, no warranty.** The script runs as root and changes a production monitoring system. Try it on a test VM first and take a VM snapshot before every real run. In this review the code was read and its planning logic was run against the live Checkmk catalog; it was **not** executed against a real Checkmk site.
+> **Alpha, no warranty.** The script runs as root and changes a production monitoring system. Try it on a test VM first and take a VM snapshot before every real run. The code was reviewed several times and is covered by 52 tests with a simulated `omd`; it was **not** executed against a real Checkmk site.
 
 ## Abstract
 
@@ -83,7 +83,7 @@ Offline: `--versions-file stable_downloads.json --pubkey-file Check_MK-pubkey.gp
 | `--backup-once` | off | One backup before the first step only |
 | `--backup-dir DIR` | `/var/backups/checkmk` | Where backups go |
 | `--keep-backups N` | `5` | Keep the N newest backups per site (`0` = all); backups of the current run are never deleted |
-| `--require-gpg` | off | Reject a `.deb` that has no embedded GPG signature block |
+| `--allow-unsigned-deb` | off | Accept a `.deb` without an embedded GPG signature block (SHA-256 only). **Weakens safety.** |
 | `--gpg-fingerprint FPR` | Checkmk release key | Expected fingerprint of the signing key |
 | `--pkg-dir DIR` | `/var/tmp/cmk_update_pkgs` | Package download directory; must belong to root alone |
 | `--versions-file FILE` | – | Local catalog (offline) |
@@ -102,33 +102,50 @@ What the script does to protect you:
 
 | Safeguard | Detail |
 |---|---|
-| Verified packages | SHA-256 from the catalog (fetched over TLS with certificate check) plus GPG signature against a pinned fingerprint |
+| Verified packages | SHA-256 from the catalog (fetched over TLS with certificate check) **and** a mandatory GPG signature of the pinned Checkmk key. For `.deb` the signed content hashes are compared with the package, and packages with duplicate or extra parts are refused |
 | Backup before every step | `omd backup`, then the whole archive is read back and checked before the update starts |
 | Pre-checks | Disk space for backups, versions and packages; MKPs and local files; pip modules; unactivated changes; distributed monitoring |
 | Health check after every step | `omd status` must report everything running; the login page must answer locally |
-| Rollback | Automatic or on request from the backup of the failed step |
+| Rollback | Automatic or on request from the backup of the failed step; the archive is read and matched to the site before anything is overwritten |
+| Interrupts | Ctrl+C, SIGTERM and a dropped SSH session are held back during package install, backup, update, restore and start, and acted on at the next safe point |
 | No major version skipped | The path is cut into single steps |
 | One run at a time | Lock file; files are created for root only (umask 077) |
 | Audit trail | Complete log and a state file per site |
 
-Results of the code review of v2.3:
+Results of the code reviews (v2.3 and v2.4):
 
-- No shell invocation: every command is an argument list; site names are quoted for `su`.
-- No credentials, no telemetry. Network targets are `download.checkmk.com`, `127.0.0.1` for the health check, and PyPI when uv installs `rich`.
+- No shell invocation: every command is an argument list; site names are quoted for `su`. Commands run as the site user get no access to root's terminal.
+- No credentials, no telemetry. Network targets are `download.checkmk.com` (HTTPS only, redirects only within `*.checkmk.com`), `127.0.0.1` for the health check, and PyPI when uv installs `rich`.
 - File names from the catalog are validated before they are used in paths or URLs.
 - The pinned fingerprint `B1E7 1065 75B7 23F0 0611 C612 434D AC48 C450 3261` matched the key served by `download.checkmk.com` on 2026-12-07. Compare it yourself with the Checkmk documentation.
 - Update paths were computed correctly from the live catalog for Ubuntu 22.04/24.04, Debian 12, EL 8/9 and SLES 15 SP6; on Ubuntu 20.04 the script correctly stops and asks for an OS upgrade.
 
-Known limits found in the review (not fixed in this version):
+What v2.4 fixed after three review rounds (two critical reviewers, one final review):
 
-1. **RPM systems:** `rpm -K` accepts a signature by any key in the system's RPM keyring, not only the pinned Checkmk key. The script also imports the Checkmk key into that keyring permanently.
-2. **`.deb` without signature block:** only the SHA-256 from the catalog protects it, and catalog and package come from the same server. Use `--require-gpg` to refuse such packages.
-3. **Ctrl+C:** in a terminal it also reaches the running `omd` process directly. Do not press it during backup, update or restore.
-4. **`--rollback` and site names:** the site is guessed from the file name. For names such as `prod_2` (underscore followed by a digit) the guess is wrong, so always add `--site NAME`.
-5. **`--non-interactive --rollback-mode ask`** without a terminal performs no rollback. Keep the default.
-6. **Health check is shallow:** it does not prove that checks, notifications or the agents work.
-7. **Backups hold secrets** (password hashes, automation keys). They are root-only but not encrypted.
-8. **Not verified here:** the unattended `omd update` options for 2.5 and later, and any run on a real site.
+- `.deb` signatures are mandatory; crafted packages (duplicate or extra parts, foreign key, signature block taken from another package) are refused.
+- RPM packages must carry a valid signature of the pinned Checkmk key, not of just any key in the RPM keyring.
+- A Ctrl+C or SIGTERM no longer kills `omd` in the middle of a backup, update or restore, and no longer rolls back an update that had succeeded.
+- `--rollback` finds the right site for names such as `prod_2` and checks the archive first.
+- The unattended `omd update` options for 2.5 moved behind the `update` command, as the omd source requires.
+- A dry run no longer writes state; backup rotation no longer mixes up `prod` and `prod_2`; a failing state file no longer skips the failure handling.
+
+Known limits:
+
+1. **Never run on a real site in these reviews.** The flow is tested with a simulated `omd` only.
+2. **RPM path untested on a real RPM system.** The check parses `rpm -Kv` output and refuses anything it does not recognise, so the worst case is a refused package. The Checkmk key is imported into the system RPM keyring permanently, also during `--dry-run`.
+3. **`omd update` for 2.5:** the option order follows the omd 2.5.0 source; the Checkmk documentation shows a different order. Neither was executed here.
+4. **Real `.deb` check:** the signature block of the real `check-mk-raw-2.4.0p43` package verified against the real Checkmk key. The content hashes were tested with generated packages, not with the 286 MB original.
+5. **Health check is shallow:** it does not prove that checks, notifications or the agents work.
+6. **Backups hold secrets** (password hashes, automation keys). They are root-only but not encrypted.
+7. **Interactive mode:** Ctrl+C goes to `omd` itself, which then aborts the update on its own.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+52 tests, no root, no network, no Checkmk needed (some need `gpg`). They cover version planning, catalog validation, the package signature check with a generated key, the RPM output parser, rollback site detection, interrupt handling, and the complete update flow against a simulated `omd`: success, conflict, failed health check with rollback, interrupt during an update, dry run.
 
 ## Rolling back
 
@@ -162,11 +179,11 @@ After a successful update, do by hand: acknowledge incompatible Werks in the GUI
 
 ## Checksums
 
-`cmk_safe_update.py` v2.3, as committed in this repository:
+`cmk_safe_update.py` v2.4, as committed in this repository:
 
 ```text
-SHA-256  1101724460a71413c9331956da00b44f1278db5b0b80f6f7c2761fff94cec4a3
-SHA-512  f9eabea66a4e2a381a68e0fd7920461085aa72a54ba2308d164c12d74cf7636e602f24202954b37f36fa62506fea224591e24909484ffbe82f8f32046a218a48
+SHA-256  f4c9082f178956e68392f99a07904d9c9537a45f09264a413288d48b11729dc6
+SHA-512  6ae9a6dfe6b038df5251f7451f1facf36fa1e2ff41aa442dac217ab08a086e7d5e890f3208b811b5bfc5ca33b73c5deb84b5f9d2e8727abc3e2b6aaf69851d18
 ```
 
 ```bash

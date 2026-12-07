@@ -1,14 +1,15 @@
 #!/usr/bin/env -S uv run --script
 # -*- coding: utf-8 -*-
 # =============================================================================================
-#  cmk_safe_update.py  v2.3  -  sicheres, vollautomatisches Update von Checkmk Raw/Community
+#  cmk_safe_update.py  v2.4  -  sicheres, vollautomatisches Update von Checkmk Raw/Community
 # =============================================================================================
 #
 #  KURZ: Das Script ermittelt das Ziel SELBST und aktualisiert Schritt fuer Schritt, bis die
 #        aktuellste fuer dieses Betriebssystem verfuegbare Checkmk-Version erreicht ist.
 #        Zu grosse Spruenge werden automatisch in mehrere Updates zerlegt, z.B.:
 #            2.4.0p15 -> 2.4.0p43 -> 2.5.0p23
-#        Vor jedem Schritt: Backup. Nach jedem Schritt: Gesundheitscheck. Bei Fehler: Rollback.
+#        Vor jedem Schritt: Backup. Nach jedem Schritt: Gesundheitscheck. Bei Fehler: Rollback
+#        (interaktiv nach Rueckfrage, mit --non-interactive automatisch).
 #
 #  ---------------------------------------------------------------------------------------------
 #  BENUTZUNG (immer als root)
@@ -23,7 +24,8 @@
 #  2) Stand anzeigen (aendert nichts)
 #       ./cmk_safe_update.py --status
 #
-#  3) Probelauf: Plan, Vorpruefungen, Download + Pruefung der Pakete (Sites unveraendert)
+#  3) Probelauf: Plan, Vorpruefungen, Download + Pruefung der Pakete (Sites unveraendert;
+#     auf RPM-Systemen wird der Checkmk-Schluessel in den RPM-Schluesselbund eingetragen)
 #       ./cmk_safe_update.py --site mysite --dry-run
 #
 #  4) Update bis zur aktuellsten Version (interaktiv: Rueckfragen + Konflikt-Dialoge von omd)
@@ -42,7 +44,8 @@
 #       --backup-once          nur ein Backup vor dem ersten Schritt (spart Platz)
 #       --keep-backups N       je Site nur die N neuesten Backups behalten (Standard 5, 0 = alle;
 #                              Backups des aktuellen Laufs werden nie geloescht)
-#       --require-gpg          .deb ohne GPG-Signaturblock ablehnen (statt nur SHA256)
+#       --allow-unsigned-deb   .deb ohne GPG-Signaturblock zulassen (nur SHA256; unsicherer).
+#                              Standard seit v2.4: Signatur des Checkmk-Schluessels ist Pflicht
 #       --backup-dir DIR       Standard /var/backups/checkmk
 #       --rollback-mode M      ask | auto | none   (Standard ask, mit --non-interactive auto)
 #       --cleanup              danach unbenutzte Versionen entfernen (Rollback-Versionen bleiben)
@@ -61,7 +64,7 @@
 #       Backups  : /var/backups/checkmk/<site>/<site>_<version>_vor-<ziel>_<zeit>.tar.gz
 #       Pakete   : /var/tmp/cmk_update_pkgs/
 #
-#  Exitcodes: 0 OK | 1 Update-/Pruefungsfehler | 2 nicht root | 3 laeuft bereits
+#  Exitcodes: 0 OK | 1 Update-/Pruefungsfehler | 2 nicht root/Aufruffehler | 3 laeuft bereits
 #             4 unerwarteter Fehler | 5 verschoben (--min-age-days)
 #             130 Abbruch (Strg+C/SIGTERM)
 #
@@ -99,6 +102,7 @@ import argparse
 import datetime
 import fcntl
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -106,12 +110,14 @@ import re
 import shutil
 import signal
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:  # optionale, schoenere Konsolenausgabe (ueber uv automatisch installiert)
@@ -126,7 +132,7 @@ except ImportError:  # Fallback: reine Standardbibliothek
 
 CONSOLE = None  # wird in setup_logging() gesetzt, wenn rich aktiv ist
 
-__version__ = "2.3"
+__version__ = "2.4"
 
 # ---------------------------------------------------------------- Konstanten
 VERSIONS_URL = "https://download.checkmk.com/stable_downloads.json"
@@ -248,7 +254,7 @@ CHILD_ENV = child_env()
 
 
 def qjoin(cmd):
-    return " ".join(c if re.match(r"^[\w./:=@%+,-]+$", c) else "'%s'" % c.replace("'", "'\\''")
+    return " ".join(c if re.fullmatch(r"[\w./:=@%+,-]+", c) else "'%s'" % c.replace("'", "'\\''")
                     for c in cmd)
 
 
@@ -262,21 +268,52 @@ def run(cmd, check=True, dry=False, as_user=None, interactive=False, hint=None, 
         return 0, ""
     log.debug("CMD: %s", s)
     t0 = time.time()
-    p = None
+    p, shield = None, False
     try:
         if interactive:
-            rc, out = subprocess.call(cmd, env=CHILD_ENV), ""
+            # Strg+C geht vom Terminal direkt an omd (gleiche Prozessgruppe); omd bricht dann
+            # selbst geordnet ab. Hier nur warten - subprocess.call() wuerde omd nach 0,25 s
+            # hart beenden (SIGKILL).
+            p = subprocess.Popen(cmd, env=CHILD_ENV)
+            while True:
+                try:
+                    rc, out = p.wait(), ""
+                    break
+                except KeyboardInterrupt:
+                    # Kam das Signal nur an dieses Script (kill), laeuft omd normal zu Ende;
+                    # der Abbruch wird dann nach dem Schritt ausgefuehrt.
+                    Critical.pending = True
+                    log.warning("Abbruch angefordert - warte auf das Ende von %s ...", cmd[0])
         else:
+            # Eigene Session ohne Terminal in zwei Faellen:
+            #  * kritische Abschnitte: Strg+C im Terminal geht sonst an die ganze Prozessgruppe
+            #    und wuerde omd backup/update/restore direkt abbrechen;
+            #  * Kommandos als Site-User: dessen Code (.profile, mkp) darf keinen Zugriff auf
+            #    das Terminal von root bekommen (Tastatureingaben einschleusen).
+            shield = bool(Critical.depth or as_user)
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 env=CHILD_ENV)
+                                 stdin=subprocess.DEVNULL if shield else None,
+                                 env=CHILD_ENV, start_new_session=shield)
             raw, _ = p.communicate(timeout=timeout)
             out, rc = raw.decode("utf-8", "replace"), p.returncode
     except FileNotFoundError:
         raise UpdateError("Programm nicht gefunden: %s" % cmd[0], phase=Ctx.phase, cmd=s)
     except subprocess.TimeoutExpired:
         if p:
-            p.kill()
+            try:  # eigene Session -> ganze Prozessgruppe beenden, sonst nur das Kind
+                os.killpg(p.pid, signal.SIGKILL) if shield else p.kill()
+            except OSError:
+                p.kill()
+            p.wait()
         raise UpdateError("Zeitueberschreitung", phase=Ctx.phase, cmd=s, hint=hint)
+    except BaseException:
+        if p and p.poll() is None:  # Abbruch von aussen: Kind nicht verwaist weiterlaufen lassen
+            try:
+                os.killpg(p.pid, signal.SIGTERM) if shield else p.terminate()
+                p.wait(timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        raise
     for line in out.splitlines():
         log.debug("  | %s", line)
     log.debug("  -> rc=%s (%.1fs)", rc, time.time() - t0)
@@ -287,27 +324,45 @@ def run(cmd, check=True, dry=False, as_user=None, interactive=False, hint=None, 
 
 
 class Critical(object):
-    """Strg+C/SIGTERM waehrend Backup/Update/Restore verzoegern statt abbrechen.
-    Ein Abbruch mitten in 'omd restore' koennte die Site unbrauchbar hinterlassen."""
+    """Strg+C/SIGTERM/SIGHUP waehrend Backup/Update/Restore/Start nur VORMERKEN.
+    Ein Abbruch mitten in 'omd restore' koennte die Site unbrauchbar hinterlassen.
+    Solange depth > 0 ist, startet run() Kindprozesse in einer eigenen Session.
+    Der vorgemerkte Abbruch wird erst an einer sicheren Stelle ausgefuehrt
+    (check_interrupt), nie beim Verlassen des Abschnitts - sonst wuerde z.B. ein
+    erfolgreiches Update als Fehler behandelt und zurueckgerollt."""
+
+    depth = 0
+    pending = False
 
     def __init__(self, what):
-        self.what, self.pending, self.old = what, False, {}
+        self.what, self.old = what, {}
 
     def _h(self, signum, _frame):
-        self.pending = True
-        log.warning("Signal %s empfangen - wird nach '%s' ausgefuehrt.", signum, self.what)
+        Critical.pending = True
+        log.warning("Signal %s empfangen - Abbruch erfolgt nach '%s' an sicherer Stelle.",
+                    signum, self.what)
 
     def __enter__(self):
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) is signal.SIG_IGN:
+                continue  # z.B. SIGHUP unter nohup: ignoriert lassen
             self.old[sig] = signal.signal(sig, self._h)
+        Critical.depth += 1
         return self
 
     def __exit__(self, *exc):
+        Critical.depth -= 1
         for sig, h in self.old.items():
             signal.signal(sig, h)
-        if self.pending and exc[0] is None:
-            raise KeyboardInterrupt()
         return False
+
+
+def check_interrupt():
+    """Fuehrt einen vorgemerkten Abbruch aus. Nur an Stellen aufrufen, an denen die Site in
+    einem sauberen Zustand ist."""
+    if Critical.pending:
+        Critical.pending = False
+        raise KeyboardInterrupt()
 
 
 def confirm(question, assume_yes):
@@ -317,7 +372,11 @@ def confirm(question, assume_yes):
     if not sys.stdin.isatty():
         raise UpdateError("Rueckfrage noetig, aber keine TTY", phase=Ctx.phase,
                           hint="Mit --yes starten oder interaktiv ausfuehren.")
-    return input("%s [j/N]: " % question).strip().lower() in ("j", "ja", "y", "yes")
+    try:
+        return input("%s [j/N]: " % question).strip().lower() in ("j", "ja", "y", "yes")
+    except (EOFError, OSError):  # Terminal weg (z.B. SSH abgerissen) = nein
+        log.warning("Keine Antwort moeglich (Terminal geschlossen) -> nein")
+        return False
 
 
 def gib(b):
@@ -331,11 +390,27 @@ def free_bytes(path):
 
 
 # ---------------------------------------------------------------- Netzwerk
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """Weiterleitungen nur zu https://*.checkmk.com folgen (kein Downgrade, kein Fremdserver)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        host = (urllib.parse.urlsplit(newurl).hostname or "").lower()
+        if not newurl.lower().startswith("https://") or \
+                not (host == "checkmk.com" or host.endswith(".checkmk.com")):
+            raise urllib.error.URLError("Weiterleitung abgelehnt (nur https://*.checkmk.com): %s"
+                                        % newurl)
+        return urllib.request.HTTPRedirectHandler.redirect_request(
+            self, req, fp, code, msg, headers, newurl)
+
+
 def http_get(url, dest=None, timeout=60):
     """HTTPS-Abruf mit Zertifikatspruefung (urllib-Standard). Proxy via https_proxy."""
+    if not url.lower().startswith("https://"):
+        raise UpdateError("Nur https:// ist erlaubt", phase=Ctx.phase, cmd="GET " + url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    opener = urllib.request.build_opener(_HttpsOnlyRedirect())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with opener.open(req, timeout=timeout) as r:
             if dest is None:
                 return r.read()
             tmp = dest + ".part"
@@ -357,8 +432,10 @@ def http_get(url, dest=None, timeout=60):
     except urllib.error.HTTPError as e:
         raise UpdateError("HTTP %s beim Abruf" % e.code, phase=Ctx.phase, cmd="GET " + url,
                           hint="Version/Datei auf dem Server nicht vorhanden?")
-    except (urllib.error.URLError, OSError) as e:
-        raise UpdateError("Download-Server nicht erreichbar: %s" % e, phase=Ctx.phase,
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        if dest and os.path.exists(dest + ".part"):
+            os.unlink(dest + ".part")
+        raise UpdateError("Download fehlgeschlagen: %s" % e, phase=Ctx.phase,
                           cmd="GET " + url,
                           hint="Firewall/Proxy pruefen (https_proxy setzen) oder "
                                "--versions-file/--pubkey-file/--pkg-dir offline nutzen.")
@@ -431,18 +508,19 @@ class Catalog(object):
         self.majors = {}
         for _, info in data["checkmk"].items():
             v = Version(info["version"])
-            v.release_date = info.get("release_date")
+            rd = info.get("release_date")  # Unix-Zeit; alles andere wie "unbekannt" behandeln
+            v.release_date = rd if isinstance(rd, (int, float)) and 0 < rd < 4102444800 else None
             v.cls = info.get("class")
             eds = info.get("editions", {})
             entry = (eds.get("community") or eds.get("raw") or {}).get(platform.dist)
             if entry:
                 fn, sha = entry[0], entry[1].lower()
                 # Katalogdaten nie ungeprueft in Pfade/URLs uebernehmen (Pfad-Traversal)
-                if not re.match(r"^check-mk-(raw|community)-%s[\w.+-]*\.(deb|rpm)$"
-                                % re.escape(v.base), fn) or "/" in fn or ".." in fn:
+                if not re.fullmatch(r"check-mk-(raw|community)-%s[\w.+-]*\.(deb|rpm)"
+                                    % re.escape(v.base), fn) or "/" in fn or ".." in fn:
                     raise UpdateError("Unzulaessiger Dateiname im Katalog: %r" % fn,
                                       phase=Ctx.phase, hint="Katalog manipuliert? Abbruch.")
-                if not re.match(r"^[0-9a-f]{64}$", sha):
+                if not re.fullmatch(r"[0-9a-f]{64}", sha):
                     raise UpdateError("Unzulaessiger SHA256 im Katalog fuer %s" % fn,
                                       phase=Ctx.phase)
                 v.filename, v.sha256 = fn, sha
@@ -477,40 +555,70 @@ class Catalog(object):
 
 # ---------------------------------------------------------------- Signaturpruefung
 class Verifier(object):
-    def __init__(self, workdir, fpr, pubkey_file=None, require_gpg=False):
-        self.require_gpg = require_gpg
+    def __init__(self, workdir, fpr, pubkey_file=None, allow_unsigned_deb=False):
+        self.allow_unsigned_deb = allow_unsigned_deb
         self.fpr = fpr.replace(" ", "").upper()
-        self.home = os.path.join(workdir, "gnupg")
-        os.makedirs(self.home, mode=0o700, exist_ok=True)
+        if not re.fullmatch(r"[0-9A-F]{40}", self.fpr):
+            raise UpdateError("--gpg-fingerprint muss 40 Hex-Zeichen haben", phase=Ctx.phase)
+        stage = os.path.join(workdir, "gnupg-import")
+        os.makedirs(stage, mode=0o700, exist_ok=True)
         keyfile = pubkey_file or os.path.join(workdir, "Check_MK-pubkey.gpg")
         if not pubkey_file:
             http_get(PUBKEY_URL, keyfile)
-        run(["gpg", "--batch", "--homedir", self.home, "--import", keyfile])
-        _, out = run(["gpg", "--batch", "--homedir", self.home, "--with-colons", "--fingerprint"])
+        run(["gpg", "--batch", "--homedir", stage, "--import", keyfile])
+        _, out = run(["gpg", "--batch", "--homedir", stage, "--with-colons", "--fingerprint"])
         fprs = [l.split(":")[9] for l in out.splitlines() if l.startswith("fpr:")]
         if self.fpr not in fprs:
             raise UpdateError("Signaturschluessel hat nicht den erwarteten Fingerprint",
                               phase=Ctx.phase, output="gefunden: %s" % fprs,
                               hint="Moegliche Manipulation ODER Key-Rotation bei Checkmk. "
                                    "Fingerprint unabhaengig pruefen, ggf. --gpg-fingerprint.")
+        # Die Schluesseldatei kann weitere Schluessel enthalten. Geprueft wird nur gegen einen
+        # zweiten Schluesselbund, der AUSSCHLIESSLICH den gepinnten Schluessel enthaelt - dann
+        # kann keine Signatur eines anderen Schluessels als gueltig durchgehen.
+        self.home = os.path.join(workdir, "gnupg")
+        os.makedirs(self.home, mode=0o700, exist_ok=True)
+        pinned = os.path.join(workdir, "pinned-key.gpg")
+        run(["gpg", "--batch", "--homedir", stage, "--yes", "--output", pinned,
+             "--export", self.fpr])
+        run(["gpg", "--batch", "--homedir", self.home, "--import", pinned])
+        _, out = run(["gpg", "--batch", "--homedir", self.home, "--with-colons", "--fingerprint"])
+        prim = [l for l in out.splitlines() if l.startswith("pub:")]
+        self.key_fprs = [l.split(":")[9].upper() for l in out.splitlines()
+                         if l.startswith("fpr:")]  # Hauptschluessel + Unterschluessel
+        if len(prim) != 1 or not self.key_fprs or self.key_fprs[0] != self.fpr:
+            raise UpdateError("Schluesselbund enthaelt nicht genau den gepinnten Schluessel",
+                              phase=Ctx.phase, output=out)
         log.info("Signaturschluessel OK (Fingerprint %s)", self.fpr)
 
-    def _gpg_ok(self, path):
+    def _signed_text(self, path):
+        """Prueft eine Klartext-Signatur und liefert NUR den signierten Text (sonst None).
+        Genau eine gueltige Signatur des gepinnten Schluessels, nichts Fehlgeschlagenes."""
         fd, status = tempfile.mkstemp(dir=self.home)
         os.close(fd)
-        subprocess.call(["gpg", "--batch", "--homedir", self.home, "--status-file", status,
-                         "--verify", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        env=CHILD_ENV)
-        with open(status, errors="replace") as f:
-            out = f.read()
-        os.unlink(status)
-        good = "[GNUPG:] GOODSIG" in out
-        for l in out.splitlines():
-            if l.startswith("[GNUPG:] VALIDSIG"):
-                p = l.split()
-                if good and self.fpr in (p[2].upper(), p[-1].upper()):
-                    return True
-        return False
+        fd, text = tempfile.mkstemp(dir=self.home)
+        os.close(fd)
+        try:
+            subprocess.call(["gpg", "--batch", "--homedir", self.home, "--status-file", status,
+                             "--yes", "--output", text, "--decrypt", path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, env=CHILD_ENV)
+            with open(status, errors="replace") as f:
+                st = [l.split() for l in f.read().splitlines() if l.startswith("[GNUPG:] ")]
+            with open(text, "rb") as f:
+                body = f.read(1 << 20)
+        finally:
+            os.unlink(status)
+            os.unlink(text)
+        kinds = [l[1] for l in st if len(l) > 1]
+        if kinds.count("GOODSIG") != 1 or kinds.count("VALIDSIG") != 1 or \
+                set(kinds) & {"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG",
+                              "NO_PUBKEY"}:
+            return None
+        valid = [l for l in st if l[1] == "VALIDSIG"][0]
+        if self.fpr not in (valid[2].upper(), valid[-1].upper()):
+            return None
+        return body.decode("utf-8", "replace")
 
     @staticmethod
     def sha256_of(path):
@@ -536,54 +644,79 @@ class Verifier(object):
             exp = os.path.join(self.home, "export.asc")
             run(["gpg", "--batch", "--homedir", self.home, "--armor", "--yes", "--output", exp,
                  "--export", self.fpr])
+            # rpm prueft gegen den RPM-Schluesselbund des Systems; der Checkmk-Schluessel wird
+            # dort dauerhaft eingetragen (auch im Dry-Run, sonst waere keine Pruefung moeglich).
             run(["rpm", "--import", exp])
-            rc, out = run(["rpm", "-K", path], check=False)
-            # Unsigniert liefert rpm -K "digests OK" mit rc=0 -> Signatur explizit verlangen
-            if rc != 0 or "NOT OK" in out.upper() or \
-                    not re.search(r"signatures OK|\bpgp\b|\bgpg\b", out, re.I):
-                raise UpdateError("RPM-Signatur ungueltig: %s" % name, phase=Ctx.phase,
-                                  cmd="rpm -K " + path, rc=rc, output=out)
-            log.info("GPG-Signatur OK    : %s", name)
+            rc, out = run(["rpm", "-Kv", path], check=False)
+            # rpm -K akzeptiert JEDEN Schluessel im RPM-Schluesselbund und meldet unsignierte
+            # Pakete mit rc=0. Daher: mindestens eine gueltige Signatur genau des gepinnten
+            # Schluessels verlangen und keine fehlgeschlagene Pruefung dulden.
+            if rc != 0 or not rpm_signed_by(out, self.key_fprs):
+                raise UpdateError("RPM ist nicht gueltig mit dem Checkmk-Schluessel signiert: %s"
+                                  % name, phase=Ctx.phase, cmd="rpm -Kv " + path, rc=rc,
+                                  output=out,
+                                  hint="Paket NICHT installieren. Erwartet wird eine Zeile "
+                                       "'... Signature, key ID %s: OK'."
+                                       % self.fpr[-8:].lower())
+            log.info("GPG-Signatur OK    : %s (Schluessel %s)", name, self.fpr[-16:])
             return
         # .deb: 'gpg --verify paket.deb' prueft NUR den eingebetteten Block, nicht den
         # Inhalt (getestet). Daher Signatur von _gpgbuilder + Hashes aller ar-Member.
         res = self._verify_dpkg_sig(path)
         if res is True:
             log.info("GPG-Signatur OK    : %s (inkl. Inhalts-Hashes)", name)
-        elif res is None and sha256 and not self.require_gpg:
-            log.warning("Kein dpkg-sig-Block in %s - Integritaet nur ueber SHA256 belegt.", name)
+        elif res is None and sha256 and self.allow_unsigned_deb:
+            log.warning("Kein Signaturblock in %s - wegen --allow-unsigned-deb nur ueber "
+                        "SHA256 belegt (Katalog und Paket kommen vom selben Server!).", name)
         elif res is None:
             raise UpdateError("Kein GPG-Signaturblock in %s" % name, phase=Ctx.phase,
-                              hint="--require-gpg aktiv bzw. kein SHA256 vorhanden.")
+                              hint="Paket NICHT installieren. Offizielle Checkmk-Pakete sind "
+                                   "signiert. Nur wenn du die Quelle sicher kennst: "
+                                   "--allow-unsigned-deb.")
         else:
             raise UpdateError("GPG-Signatur/Inhalt ungueltig: %s" % name, phase=Ctx.phase,
                               hint="Paket NICHT installieren. Neu laden, Quelle pruefen.")
 
     def _verify_dpkg_sig(self, path):
-        """True = gueltig, False = ungueltig, None = kein Signaturblock."""
-        members = ar_members(path)
+        """True = gueltig, False = ungueltig, None = kein Signaturblock.
+        Streng: Das Paket muss aus genau debian-binary, control.tar.*, data.tar.* und
+        _gpgbuilder bestehen (keine doppelten oder zusaetzlichen Bestandteile), und die
+        Hash-Liste wird nur aus dem tatsaechlich signierten Text gelesen."""
+        try:
+            members = ar_members(path)
+        except ValueError as e:
+            log.error("Paketarchiv ist fehlerhaft aufgebaut: %s", e)
+            return False
         if "_gpgbuilder" not in members:
             return None
+        content = sorted(n for n in members if n != "_gpgbuilder")
+        if len(content) != 3 or content[2] != "debian-binary" or \
+                not content[0].startswith("control.tar") or not content[1].startswith("data.tar"):
+            log.error("Unerwartete Paketbestandteile: %s", sorted(members))
+            return False
         off, size = members["_gpgbuilder"]
+        if size > 64 * 1024:
+            return False
         with open(path, "rb") as f:
             f.seek(off)
             data = f.read(size)
         fd, sig = tempfile.mkstemp(dir=self.home)
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        ok = self._gpg_ok(sig)
-        os.unlink(sig)
-        if not ok:
+        try:
+            text = self._signed_text(sig)
+        finally:
+            os.unlink(sig)
+        if text is None:
             return False
-        files = re.findall(r"^\s+([0-9a-f]{32})\s+([0-9a-f]{40})\s+(\d+)\s+(\S+)\s*$",
-                           data.decode("utf-8", "replace"), re.M)
-        signed = set(f[3] for f in files)
-        if not files or set(members) - signed - {"_gpgbuilder"}:
-            log.error("Nicht signierte Paketbestandteile: %s",
-                      set(members) - signed - {"_gpgbuilder"})
+        files = re.findall(r"^[ \t]*([0-9a-f]{32})[ \t]+([0-9a-f]{40})[ \t]+(\d+)[ \t]+(\S+)[ \t]*$",
+                           text, re.M)
+        if sorted(f[3] for f in files) != content:
+            log.error("Signierte Liste passt nicht zum Paket: signiert %s, enthalten %s",
+                      sorted(f[3] for f in files), content)
             return False
         for md5, sha1, sz, n in files:
-            if n not in members or members[n][1] != int(sz):
+            if members[n][1] != int(sz):
                 return False
             h5, h1 = hashlib.md5(), hashlib.sha1()
             with open(path, "rb") as f:
@@ -591,6 +724,8 @@ class Verifier(object):
                 left = members[n][1]
                 while left:
                     c = f.read(min(left, 1 << 20))
+                    if not c:
+                        return False  # Datei kuerzer als im Kopf behauptet
                     h5.update(c)
                     h1.update(c)
                     left -= len(c)
@@ -600,18 +735,51 @@ class Verifier(object):
         return True
 
 
+def rpm_signed_by(output, fprs):
+    """Wertet 'rpm -Kv' aus: True nur, wenn mindestens eine Signaturzeile mit einer
+    Schluessel-ID aus fprs auf OK endet und keine Zeile fehlschlaegt.
+    Beispielzeile: '    Header V4 RSA/SHA256 Signature, key ID c4503261: OK'"""
+    wanted = [f.lower() for f in fprs]
+    good = False
+    for line in output.splitlines():
+        low = line.strip().lower()
+        if re.search(r":\s*(bad|nokey|nottrusted|notfound|not ok)\b", low) or "not ok" in low:
+            return False
+        if "signature" in low and re.search(r":\s*ok$", low):
+            ids = re.findall(r"\b[0-9a-f]{8,40}\b", low)
+            if any(w.endswith(i) for i in ids for w in wanted):
+                good = True
+            else:
+                return False  # gueltige Signatur, aber von einem fremden Schluessel
+    return good
+
+
 def ar_members(path):
+    """Bestandteile eines ar-Archivs (.deb) als {name: (offset, groesse)}.
+    Kein ar-Archiv -> {}. Alles Mehrdeutige ist ein Fehler (ValueError): doppelte Namen,
+    kaputte Koepfe, Groessen ueber das Dateiende hinaus. Sonst koennten diese Pruefung und
+    dpkg unterschiedliche Bestandteile fuer 'den' Inhalt halten."""
     res = {}
+    total = os.path.getsize(path)
     with open(path, "rb") as f:
         if f.read(8) != b"!<arch>\n":
             return res
         while True:
             hdr = f.read(60)
-            if len(hdr) < 60:
+            if not hdr or hdr == b"\n":
                 break
+            if len(hdr) < 60 or hdr[58:60] != b"`\n":
+                raise ValueError("defekter Kopf bei Byte %d" % (f.tell() - len(hdr)))
             name = hdr[:16].decode("ascii", "replace").strip().rstrip("/")
-            size = int(hdr[48:58].decode().strip())
-            res[name] = (f.tell(), size)
+            raw = hdr[48:58].strip()
+            if not re.fullmatch(rb"[0-9]{1,10}", raw):
+                raise ValueError("ungueltige Groesse fuer %r" % name)
+            size, off = int(raw), f.tell()
+            if not name or name in res:
+                raise ValueError("leerer oder doppelter Name %r" % name)
+            if off + size > total:
+                raise ValueError("%r reicht ueber das Dateiende hinaus" % name)
+            res[name] = (off, size)
             f.seek(size + size % 2, 1)
     return res
 
@@ -637,18 +805,23 @@ def installed_versions():
 class State(object):
     """Fortschritt je Site als JSON (fuer --status und Nachvollziehbarkeit/Audit)."""
 
-    def __init__(self, site):
+    def __init__(self, site, dry=False):
+        self.dry = dry
         os.makedirs(STATEDIR, mode=0o700, exist_ok=True)
         self.path = os.path.join(STATEDIR, "state_%s.json" % site)
         self.data = {"site": site, "history": []}
         if os.path.isfile(self.path):
             try:
                 with open(self.path) as f:
-                    self.data = json.load(f)
-            except ValueError:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("history", []), list):
+                    self.data = data
+            except (ValueError, OSError):
                 pass
 
     def event(self, kind, **kw):
+        if self.dry:  # ein Probelauf darf nicht als echter Lauf im Status stehen
+            return
         kw.update(kind=kind, time=datetime.datetime.now().isoformat(timespec="seconds"))
         self.data.setdefault("history", []).append(kw)
         self.data["history"] = self.data["history"][-200:]
@@ -665,18 +838,20 @@ def prechecks(site, current, steps, args):
     home = os.path.join(OMD_SITES, site)
     major_jump = steps[-1].major != current.major
 
-    _, out = run(["find", "-L", home + "/local", "-type", "f"], check=False)
+    # ohne -L und mit -xdev: ein Symlink ~/local -> / darf root nicht durchs ganze System schicken
+    _, out = run(["find", home + "/local/", "-xdev", "(", "-type", "f", "-o", "-type", "l", ")"],
+                 check=False, timeout=300)
     lf = [l for l in out.splitlines() if l.strip()]
     if lf:
         warn.append("%d lokale Datei(en) unter ~/local (Liste im Log)" % len(lf))
         for l in lf:
             log.debug("local: %s", l)
 
-    rc, out = run(["mkp", "list"], as_user=site, check=False)
+    rc, out = run(["mkp", "list"], as_user=site, check=False, timeout=180)
     if rc == 0 and re.search(r"\S", out) and "no packages" not in out.lower():
         log.info("Installierte MKPs:\n%s", out.rstrip())
         warn.append("MKPs installiert - Kompatibilitaet mit %s pruefen" % steps[-1].major_str)
-    rc, out = run(["mkp", "find"], as_user=site, check=False)
+    rc, out = run(["mkp", "find"], as_user=site, check=False, timeout=180)
     if rc == 0 and re.search(r"/|\.py", out):
         log.info("Unpaketierte lokale Dateien (mkp find):\n%s", out.rstrip())
         warn.append("Unpaketierte lokale Dateien vorhanden (mkp find)")
@@ -698,9 +873,9 @@ def prechecks(site, current, steps, args):
             warn.append("Evtl. nicht aktivierte Aenderungen (%s) - vorher aktivieren" % fn)
 
     sm = os.path.join(home, "etc/check_mk/multisite.d/sites.mk")
-    if os.path.isfile(sm):
+    if os.path.isfile(sm) and not os.path.islink(sm) and os.path.getsize(sm) < 8 << 20:
         with open(sm, errors="replace") as f:
-            n = len(re.findall(r"['\"]socket['\"]\s*:", f.read()))
+            n = len(re.findall(r"['\"]socket['\"]\s*:", f.read(8 << 20)))
         if n > 1:
             m = ("Verteiltes Monitoring (%d Sites): erst ALLE Remote-Sites, zuletzt die "
                  "Zentrale aktualisieren! Bestaetigen mit --distributed-ok" % n)
@@ -729,9 +904,12 @@ def update_cmd(site, step, non_interactive):
     v = str(step)
     if not non_interactive:
         return ["omd", "-V", v, "update", site]
-    if step.major >= (2, 5, 0):  # neue Script-Optionen ab omd 2.5
-        return ["omd", "--skeleton=abort", "--pre-flight=abort", "--confirm-version",
-                "-V", v, "update", site]
+    if step.major >= (2, 5, 0):
+        # Ab omd 2.5: --skeleton/--pre-flight ersetzen --conflict. Es sind Optionen des
+        # Kommandos 'update' und muessen NACH 'update' stehen; vor dem Kommando kennt omd nur
+        # -V/-f/-v (omdlib/global_options.py, sonst "Invalid global option").
+        return ["omd", "-V", v, "update", "--skeleton=abort", "--pre-flight=abort",
+                "--confirm-version", site]
     return ["omd", "-f", "-V", v, "update", "--conflict=abort", site]  # omd <= 2.4
 
 
@@ -747,8 +925,9 @@ def stop_site(site, dry):
 
 
 def start_and_check(site, dry):
-    run(["omd", "update-apache-config", site], check=False, dry=dry)
-    _, out = run(["omd", "start", site], check=False, dry=dry)
+    with Critical("omd start"):
+        run(["omd", "update-apache-config", site], check=False, dry=dry)
+        _, out = run(["omd", "start", site], check=False, dry=dry)
     if dry:
         return
     time.sleep(3)
@@ -771,7 +950,9 @@ def gui_check(site):
     for scheme in ("http", "https"):
         url = "%s://127.0.0.1/%s/check_mk/login.py" % (scheme, site)
         try:
-            with urllib.request.urlopen(url, timeout=20, context=ctx) as r:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                 urllib.request.HTTPSHandler(context=ctx))
+            with opener.open(url, timeout=20) as r:
                 if r.status == 200:
                     return url
         except Exception as e:  # noqa
@@ -781,20 +962,28 @@ def gui_check(site):
 
 def make_backup(site, version, args, state, label):
     bdir = os.path.join(args.backup_dir, site)
+    created = not os.path.isdir(args.backup_dir)
     os.makedirs(bdir, mode=0o700, exist_ok=True)
-    os.chmod(args.backup_dir, 0o700)  # Backups enthalten Secrets (htpasswd, Automation-Keys)
-    os.chmod(bdir, 0o700)
+    if created or args.backup_dir == "/var/backups/checkmk":
+        os.chmod(args.backup_dir, 0o700)  # nie ein fremdes, geteiltes Verzeichnis umstellen
+    os.chmod(bdir, 0o700)  # Backups enthalten Secrets (htpasswd, Automation-Keys)
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     f = os.path.join(bdir, "%s_%s_%s_%s.tar.gz" % (site, version, label, ts))
     log.info("Backup -> %s", f)
-    with Critical("omd backup"):
-        run(["omd", "backup", site, f], dry=args.dry_run,
-            hint="Speicherplatz / Schreibrechte in %s pruefen" % bdir)
+    try:
+        with Critical("omd backup"):
+            run(["omd", "backup", site, f], dry=args.dry_run,
+                hint="Speicherplatz / Schreibrechte in %s pruefen" % bdir)
+    except BaseException:
+        if os.path.exists(f):
+            os.unlink(f)  # unvollstaendiges Archiv nie als Backup liegen lassen
+        raise
     if args.dry_run:
         return f
     os.chmod(f, 0o600)
     rc, out = tar_check(f, site)
     if rc != 0:
+        os.rename(f, f + ".defekt")  # zaehlt nicht als Backup, bleibt zur Analyse
         raise UpdateError("Backup-Archiv ist unvollstaendig/defekt", phase=Ctx.phase,
                           cmd="tar -tzf " + f, rc=rc, output=out[-2000:],
                           hint="Update wurde NICHT gestartet.")
@@ -811,7 +1000,8 @@ def rotate_backups(site, keep, dry):
     if not os.path.isdir(bdir):
         return
     files = sorted((os.path.join(bdir, f) for f in os.listdir(bdir)
-                    if f.startswith(site + "_") and f.endswith(".tar.gz")),
+                    if re.match(r"^%s_\d+\.\d+\.\d+" % re.escape(site), f)
+                    and f.endswith(".tar.gz")),
                    key=os.path.getmtime, reverse=True)
     for f in files[keep:]:
         if os.path.getmtime(f) >= RUN_START - 60:
@@ -838,8 +1028,25 @@ def tar_check(f, site):
     return rc, err
 
 
+def site_from_backup(name, sites):
+    """Site zu einem Backup-Dateinamen '<site>_<version>_...' - nur wenn eindeutig.
+    Verglichen wird mit den vorhandenen Sites, damit 'prod_2_2.4.0...' nicht als
+    Site 'prod' gelesen wird."""
+    hits = [s for s in sites
+            if re.match(r"^%s_\d+\.\d+\.\d+(?:p\d+)?\.[a-z]+_" % re.escape(s), name)]
+    return hits[0] if len(hits) == 1 else None
+
+
 def restore(site, backup, dry):
     """Rollback: komplette Site aus Backup (Ursprungsversion muss installiert sein)."""
+    if not os.path.isfile(backup):
+        raise UpdateError("Backup-Datei nicht gefunden: %s" % backup, phase="Rollback")
+    # Vor dem Ueberschreiben der Site: Archiv komplett lesbar UND gehoert zu genau dieser Site?
+    rc, out = tar_check(backup, site)
+    if rc != 0:
+        raise UpdateError("Backup ist defekt oder gehoert nicht zur Site '%s'" % site,
+                          phase="Rollback", cmd="tar -tzf " + backup, rc=rc, output=out[-2000:],
+                          hint="Es wurde NICHTS veraendert. Richtiges Backup bzw. --site waehlen.")
     m = re.match(r"^%s_(\d+\.\d+\.\d+(?:p\d+)?\.[a-z]+)_" % re.escape(site),
                  os.path.basename(backup))
     if m and m.group(1) not in installed_versions():
@@ -848,12 +1055,13 @@ def restore(site, backup, dry):
     with Critical("omd restore"):
         run(["omd", "stop", site], check=False, dry=dry)
         run(["omd", "restore", "--reuse", "--kill", backup], dry=dry,
-            hint="Manuell: omd restore --reuse --kill %s" % backup)
+            hint="Site ist jetzt GESTOPPT. Manuell: omd restore --reuse --kill %s "
+                 "&& omd start %s" % (backup, site))
     start_and_check(site, dry)
 
 
 def process_site(site, catalog, platform, verifier, args):
-    state = State(site)
+    state = State(site, dry=args.dry_run)
     Ctx.set("Analyse Site '%s'" % site)
     current = site_version(site)
     if current.suffix not in ("cre", "community"):
@@ -876,6 +1084,9 @@ def process_site(site, catalog, platform, verifier, args):
         rel = datetime.datetime.fromtimestamp(s.release_date) if s.release_date else None
         age = (datetime.date.today() - rel.date()).days if rel else None
         too_young = age is not None and age < args.min_age_days
+        if age is None and args.min_age_days > 0:
+            log.warning("Kein Veroeffentlichungsdatum fuer %s im Katalog - --min-age-days "
+                        "kann fuer diesen Schritt nicht geprueft werden.", s)
         log.info("  Schritt %d/%d: %-22s veroeffentlicht %s%s", i, len(steps), s,
                  rel.strftime("%d.%m.%Y") if rel else "?",
                  ("  (erst %d Tag(e) alt%s)" % (age, ", zu neu" if too_young else ""))
@@ -938,14 +1149,16 @@ def process_site(site, catalog, platform, verifier, args):
     Ctx.set("Pakete installieren (ohne Downtime)")
     for s, p in zip(steps, pkgs):
         if p:
-            run(platform.install_cmd(p), dry=args.dry_run,
-                hint="Paketabhaengigkeiten / Paketquellen des OS pruefen.")
+            with Critical("Paketinstallation"):  # dpkg/rpm nie mittendrin abbrechen
+                run(platform.install_cmd(p), dry=args.dry_run,
+                    hint="Paketabhaengigkeiten / Paketquellen des OS pruefen.")
+            check_interrupt()  # Site ist noch unveraendert
             if not args.dry_run and str(s) not in installed_versions():
                 raise UpdateError("Version %s nach Installation nicht in %s" % (s, OMD_VERSIONS),
                                   phase=Ctx.phase)
     state.event("start", version=str(current), status="running", plan=[str(s) for s in steps])
 
-    first_backup = last_backup = None
+    first_backup = last_backup = backup_version = None
     for i, s in enumerate(steps, 1):
         before = current if args.dry_run else site_version(site)
         try:
@@ -953,7 +1166,9 @@ def process_site(site, catalog, platform, verifier, args):
             stop_site(site, args.dry_run)
             if i == 1 or not args.backup_once:
                 last_backup = make_backup(site, before, args, state, "vor-%s" % s.base)
+                backup_version = before
                 first_backup = first_backup or last_backup
+            check_interrupt()  # vor dem Update: Site wird unten wieder gestartet
             cmd = update_cmd(site, s, args.non_interactive)
             if args.non_interactive:
                 with Critical("omd update"):
@@ -977,17 +1192,23 @@ def process_site(site, catalog, platform, verifier, args):
             if isinstance(e, SystemExit):
                 raise
             log.debug(traceback.format_exc())
-            state.event("failed", version=str(before), status="failed",
-                        error=getattr(e, "msg", "%s: %s" % (type(e).__name__, e)),
-                        phase=Ctx.phase)
-            handle_failure(site, before, last_backup, first_backup, args, state)
+            try:  # ein Schreibfehler der Statusdatei darf die Fehlerbehandlung nicht verhindern
+                state.event("failed", version=str(before), status="failed",
+                            error=getattr(e, "msg", "%s: %s" % (type(e).__name__, e)),
+                            phase=Ctx.phase)
+            except Exception as se:  # noqa
+                log.error("Statusdatei nicht schreibbar: %s", se)
+            handle_failure(site, before, last_backup, first_backup, args, state,
+                           backup_version or before)
             raise
+        check_interrupt()  # Schritt ist komplett und geprueft: jetzt darf abgebrochen werden
     state.event("done", version=str(steps[-1]), status="ok")
     rotate_backups(site, args.keep_backups, args.dry_run)
     return {"site": site, "from": str(current), "to": str(steps[-1])}
 
 
-def handle_failure(site, before, last_backup, first_backup, args, state):
+def handle_failure(site, before, last_backup, first_backup, args, state, backup_version=None):
+    backup_version = backup_version or before  # mit --backup-once ist das die Ausgangsversion
     failed_phase = Ctx.phase
     log.error("")
     log.error("!!!! Update von '%s' fehlgeschlagen in Phase: %s", site, failed_phase)
@@ -1013,14 +1234,21 @@ def handle_failure(site, before, last_backup, first_backup, args, state):
               "\n  Ausgangsstand     : omd restore --reuse --kill %s", last_backup, first_backup)
     if args.rollback_mode == "none":
         return
-    if args.rollback_mode == "ask" and not confirm(
-            "Jetzt auf Stand vor diesem Schritt (%s) zurueckrollen?" % before, False):
-        return
-    Ctx.set("Rollback '%s' auf %s" % (site, before))
+    if args.rollback_mode == "ask":
+        try:
+            yes = confirm("Jetzt aus dem letzten Backup (Stand %s) zurueckrollen?"
+                          % backup_version, False)
+        except UpdateError:
+            yes = False
+        if not yes:
+            log.error("Kein Rollback ausgefuehrt. Site-Zustand pruefen: omd status %s", site)
+            return
+    Ctx.set("Rollback '%s' auf %s" % (site, backup_version))
     try:
         restore(site, last_backup, False)
-        state.event("rollback", version=str(before), backup=last_backup, status="rolled_back")
         log.info("Rollback erfolgreich - Site laeuft auf %s.", site_version(site))
+        state.event("rollback", version=str(site_version(site)), backup=last_backup,
+                    status="rolled_back")
     except Exception as e:  # noqa
         log.error("ROLLBACK FEHLGESCHLAGEN:\n%s", e.report() if isinstance(e, UpdateError)
                   else "%s: %s" % (type(e).__name__, e))
@@ -1073,8 +1301,11 @@ def show_status(catalog, platform, sites):
         last = "-"
         stf = os.path.join(STATEDIR, "state_%s.json" % s)
         if os.path.isfile(stf):
-            with open(stf) as f:
-                last = json.load(f).get("status") or "-"
+            try:
+                with open(stf) as f:
+                    last = json.load(f).get("status") or "-"
+            except (ValueError, OSError, AttributeError):
+                last = "? (Statusdatei defekt)"
         styles[len(rows)] = "green" if not steps else "yellow"
         rows.append((s, str(cur), st, "AKTUELL" if not steps else
                      " -> ".join(str(x) for x in steps), last))
@@ -1106,10 +1337,11 @@ def cleanup_versions(platform, args):
             run(platform.remove_cmd(pkg), check=False, dry=args.dry_run)
 
 
-def final_summary(catalog, results):
+def final_summary(catalog, results, dry=False):
     Ctx.set("Zusammenfassung")
     if results:
-        table("Durchgefuehrt", ("Site", "von", "nach"),
+        table("Geplant (Dry-Run, nichts veraendert)" if dry else "Durchgefuehrt",
+              ("Site", "von", "nach"),
               [(r["site"], r["from"], r["to"]) for r in results])
     if not catalog:
         return
@@ -1128,7 +1360,7 @@ def final_summary(catalog, results):
             log.warning("Site %s ist NICHT auf der aktuellsten Version (%s)", s, newest)
     table("Ist das die aktuellste Version?", ("Site", "Version", "aktuellste?", "Hinweis"),
           rows, styles)
-    if not any(r["from"] != r["to"] for r in results):
+    if dry or not any(r["from"] != r["to"] for r in results):
         return
     log.info("Nacharbeiten: inkompatible Werks in der GUI quittieren, Service-Discovery, "
              "Agenten auf den Hosts aktualisieren, Backups nach Pruefung archivieren.")
@@ -1180,8 +1412,10 @@ def main():
     ap.add_argument("--backup-dir", default="/var/backups/checkmk")
     ap.add_argument("--keep-backups", type=int, default=5,
                     help="je Site nur die N neuesten Backups behalten (0 = alle)")
+    ap.add_argument("--allow-unsigned-deb", action="store_true",
+                    help=".deb ohne GPG-Signaturblock zulassen (nur SHA256; unsicherer)")
     ap.add_argument("--require-gpg", action="store_true",
-                    help=".deb ohne GPG-Signaturblock ablehnen")
+                    help="ohne Wirkung: seit v2.4 ist die Signatur immer Pflicht")
     ap.add_argument("--pkg-dir", default="/var/tmp/cmk_update_pkgs")
     ap.add_argument("--versions-file", help="lokale stable_downloads.json (offline)")
     ap.add_argument("--pubkey-file", help="lokale Check_MK-pubkey.gpg (offline)")
@@ -1193,12 +1427,21 @@ def main():
     ap.add_argument("--plain", action="store_true", help="einfache Textausgabe ohne rich")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
-    if not args.non_interactive and not args.status and not sys.stdin.isatty():
-        print("Keine TTY: fuer Cron/Automatisierung --non-interactive --yes verwenden.",
-              file=sys.stderr)
+    tty = sys.stdin.isatty()
+    if not tty and not (args.non_interactive or args.status or (args.rollback and args.yes)):
+        print("Keine TTY: fuer Cron/Automatisierung --non-interactive --yes verwenden "
+              "(Rollback: --rollback DATEI --yes).", file=sys.stderr)
         return 2
     if args.rollback_mode is None:
         args.rollback_mode = "auto" if args.non_interactive else "ask"
+    if args.rollback_mode == "ask" and not tty and not (args.status or args.rollback):
+        print("--rollback-mode ask braucht eine TTY: ohne Terminal kann niemand die Rueckfrage "
+              "beantworten und es gaebe keinen Rollback. auto oder none waehlen.",
+              file=sys.stderr)
+        return 2
+    if args.keep_backups < 0 or args.min_age_days < 0:
+        print("--keep-backups und --min-age-days duerfen nicht negativ sein.", file=sys.stderr)
+        return 2
 
     if os.geteuid() != 0:
         print("Bitte als root ausfuehren.", file=sys.stderr)
@@ -1207,6 +1450,8 @@ def main():
     BACKUP_DIR_GLOBAL[0] = args.backup_dir
     logfile = setup_logging(args.verbose, args.plain)
     signal.signal(signal.SIGTERM, _sigterm)
+    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:  # nohup respektieren
+        signal.signal(signal.SIGHUP, _sigterm)  # abgerissene SSH-Sitzung: geordnet abbrechen
     log.info("cmk_safe_update %s - Log: %s", __version__, logfile)
     log.info("Python %s (%s), uv-Umgebung: %s, rich: %s", sys.version.split()[0],
              sys.executable, "ja" if sys.prefix != sys.base_prefix else "nein",
@@ -1233,17 +1478,22 @@ def main():
             raise UpdateError("Keine OMD-Sites gefunden", phase=Ctx.phase)
 
         if args.rollback:
-            m = re.match(r"^([A-Za-z]\w*?)_\d", os.path.basename(args.rollback))
-            site = args.site[0] if args.site else (m.group(1) if m else None)
+            if args.site and len(args.site) > 1:
+                raise UpdateError("--rollback braucht genau eine Site", phase="Rollback")
+            site = args.site[0] if args.site else \
+                site_from_backup(os.path.basename(args.rollback), sites)
             if site not in sites:
-                raise UpdateError("Site zum Backup nicht ermittelbar", phase="Rollback",
-                                  hint="--site angeben")
+                raise UpdateError("Site zum Backup nicht eindeutig ermittelbar", phase="Rollback",
+                                  hint="--site NAME angeben (vorhanden: %s)" % ", ".join(sites))
             if confirm("Site '%s' aus %s wiederherstellen? (aktueller Stand geht verloren)"
                        % (site, args.rollback), args.yes):
                 Ctx.set("Manueller Rollback '%s'" % site)
                 restore(site, args.rollback, args.dry_run)
-                State(site).event("rollback", backup=args.rollback, status="rolled_back")
                 log.info("Rollback fertig: %s", site_version(site))
+                State(site, dry=args.dry_run).event("rollback", backup=args.rollback,
+                                                    version=str(site_version(site)),
+                                                    status="rolled_back")
+                check_interrupt()
             return 0
 
         Ctx.set("Versionskatalog laden")
@@ -1277,17 +1527,21 @@ def main():
             catalog = catalog  # Zusammenfassung zeigt "aktuellste Version"
         else:
             os.makedirs(args.pkg_dir, mode=0o700, exist_ok=True)
-            st = os.stat(args.pkg_dir)
-            if st.st_uid != 0 or st.st_mode & 0o022:
-                raise UpdateError("Paketverzeichnis %s ist nicht root-exklusiv" % args.pkg_dir,
-                                  phase=Ctx.phase, hint="chown root:root; chmod 700")
+            st = os.lstat(args.pkg_dir)  # lstat: ein untergeschobener Symlink faellt auf
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                raise UpdateError("Paketverzeichnis %s ist kein root-exklusives Verzeichnis "
+                                  "(oder ein Symlink)" % args.pkg_dir,
+                                  phase=Ctx.phase,
+                                  hint="Echtes Verzeichnis angeben (kein Symlink); "
+                                       "chown root:root; chmod 700")
             Ctx.set("Signaturschluessel")
             verifier = Verifier(workdir, args.gpg_fingerprint, args.pubkey_file,
-                                args.require_gpg)
+                                args.allow_unsigned_deb)
             for site in sel:
                 for runde in range(1, 4):  # max. 3 Runden, falls waehrenddessen Neues erscheint
                     res = process_site(site, catalog, platform, verifier, args)
                     results.append(res)
+                    check_interrupt()
                     if args.dry_run or res["from"] == res["to"]:
                         break
                     if args.versions_file:
@@ -1318,9 +1572,15 @@ def main():
         log.error("Vollstaendiger Traceback im Log: %s", logfile)
         rc = 4
     finally:
+        for h in ("gnupg", "gnupg-import"):  # keine gpg-agent-Prozesse zuruecklassen
+            if os.path.isdir(os.path.join(workdir, h)) and shutil.which("gpgconf",
+                                                                        path=CHILD_ENV["PATH"]):
+                subprocess.call(["gpgconf", "--homedir", os.path.join(workdir, h), "--kill",
+                                 "all"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env=CHILD_ENV)
         shutil.rmtree(workdir, ignore_errors=True)
     try:
-        final_summary(catalog, results)
+        final_summary(catalog, results, args.dry_run)
     except Exception as e:  # noqa
         log.debug("Zusammenfassung fehlgeschlagen: %s", e)
     if rc == 0 and DEFERRED:
